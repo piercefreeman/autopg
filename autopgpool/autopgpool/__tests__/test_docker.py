@@ -1,10 +1,9 @@
 import os
-import shutil
 import subprocess
-import tempfile
 from pathlib import Path
-from time import sleep, time
-from typing import Generator, TypeVar
+from time import monotonic, sleep
+from typing import TypeVar
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -16,21 +15,11 @@ from autopgpool.logging import CONSOLE
 T = TypeVar("T")
 
 
-@pytest.fixture
-def temp_workspace() -> Generator[Path, None, None]:
-    """Create a temporary workspace for Docker tests"""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        workspace = Path(temp_dir) / "workspace"
-        # Copy current workspace to temp directory
-        shutil.copytree(os.getcwd(), workspace, dirs_exist_ok=True)
-        yield workspace
-
-
-def build_autopgpool_docker_image(temp_workspace: Path) -> str:
+def build_autopgpool_docker_image(project_root: Path) -> str:
     """
     Build the AutoPGPool Docker image for testing.
 
-    :param temp_workspace: Temporary directory containing a copy of the workspace
+    :param project_root: AutoPGPool project directory
     :return: Docker image tag
     """
     test_tag = "autopgpool:test"
@@ -42,7 +31,7 @@ def build_autopgpool_docker_image(temp_workspace: Path) -> str:
             test_tag,
             ".",
         ],
-        cwd=temp_workspace,
+        cwd=project_root,
         check=True,
     )
     return test_tag
@@ -54,7 +43,7 @@ def create_docker_network() -> str:
 
     :return: Network name
     """
-    network_name = f"autopgpool-test-{int(time())}"
+    network_name = f"autopgpool-test-{uuid4().hex}"
     subprocess.run(
         ["docker", "network", "create", network_name],
         check=True,
@@ -74,80 +63,68 @@ def remove_docker_network(network_name: str) -> None:
     )
 
 
-def start_postgres_container(temp_workspace: Path, network_name: str) -> tuple[str, str, int]:
+def start_postgres_container(network_name: str, postgres_version: int) -> tuple[str, str]:
     """
     Start a PostgreSQL container for testing.
 
-    :param temp_workspace: Temporary directory containing a copy of the workspace
+    :param postgres_version: PostgreSQL major version
     :param network_name: Docker network name to connect to
-    :return: Container ID, container name, and mapped port
+    :return: Container ID and container name
     """
-    # Use a random port on the host to avoid conflicts
-    postgres_port = 5433
-    container_name = f"postgres-{int(time())}"
+    container_name = f"postgres-{uuid4().hex}"
 
     container_id = (
         subprocess.check_output(
             [
                 "docker",
                 "run",
+                "--pull=always",
                 "-d",
                 "--name",
                 container_name,
                 "--network",
                 network_name,
-                "-p",
-                f"{postgres_port}:5432",
                 "-e",
                 "POSTGRES_USER=test_user",
                 "-e",
                 "POSTGRES_PASSWORD=test_password",
                 "-e",
                 "POSTGRES_DB=test_db",
-                "postgres:15",
+                f"postgres:{postgres_version}",
             ],
-            cwd=temp_workspace,
         )
         .decode()
         .strip()
     )
 
-    return container_id, container_name, postgres_port
+    return container_id, container_name
 
 
-def wait_for_postgres(container_id: str, timeout_seconds: int = 30) -> None:
-    """
-    Wait for PostgreSQL to be ready with a timeout.
-
-    :param container_id: Docker container ID
-    :param timeout_seconds: Maximum time to wait in seconds
-    """
-    start_time = time()
-    while True:
-        if time() - start_time > timeout_seconds:
-            raise TimeoutError(f"PostgreSQL not ready after {timeout_seconds} seconds")
-
-        try:
-            subprocess.run(
-                ["docker", "exec", container_id, "pg_isready", "-t", "5"],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            CONSOLE.print("PostgreSQL is ready")
-            break
-        except subprocess.CalledProcessError:
-            sleep(1)
-
-    # Give time to fully boot and be reachable
-    sleep(2)
+def wait_for_postgres(container_id: str, port: int) -> None:
+    """Wait for the PostgreSQL or PgBouncer TCP listener."""
+    deadline = monotonic() + 60
+    while monotonic() < deadline:
+        result = subprocess.run(
+            [
+                "docker",
+                "exec",
+                container_id,
+                "pg_isready",
+                "-d",
+                f"postgresql://test_user@127.0.0.1:{port}/test_db",
+            ]
+        )
+        if result.returncode == 0:
+            return
+        sleep(1)
+    raise TimeoutError(f"Container {container_id} not ready on port {port} after 60 seconds")
 
 
-def create_test_config(temp_workspace: Path, postgres_host: str, postgres_port: int) -> Path:
+def create_test_config(tmp_path: Path, postgres_host: str, postgres_port: int) -> Path:
     """
     Create a test configuration file for autopgpool using the pydantic models.
 
-    :param temp_workspace: Temporary directory containing a copy of the workspace
+    :param tmp_path: Temporary directory for the test configuration
     :param postgres_host: Hostname of the PostgreSQL container
     :param postgres_port: Port of the PostgreSQL container
     :return: Path to the configuration file
@@ -200,7 +177,7 @@ def create_test_config(temp_workspace: Path, postgres_host: str, postgres_port: 
     config_toml = tomli_w.dumps(clean_config_dict)
 
     # Write to file
-    config_path = temp_workspace / "test_config.toml"
+    config_path = tmp_path / "test_config.toml"
     with open(config_path, "wb") as f:
         f.write(config_toml.encode())
 
@@ -208,81 +185,38 @@ def create_test_config(temp_workspace: Path, postgres_host: str, postgres_port: 
 
 
 def start_autopgpool_container(
-    temp_workspace: Path,
     image_tag: str,
     config_path: Path,
     network_name: str,
-) -> tuple[str, int]:
+) -> str:
     """
     Start an autopgpool container for testing.
 
-    :param temp_workspace: Temporary directory containing a copy of the workspace
     :param image_tag: Docker image tag to run
     :param config_path: Path to the configuration file
     :param network_name: Docker network name to connect to
-    :return: Container ID and mapped port
+    :return: Container ID
     """
-    # Use a random port to avoid conflicts
-    pgbouncer_port = 6436
-    container_name = f"autopgpool-{int(time())}"
-
     container_id = (
         subprocess.check_output(
             [
                 "docker",
                 "run",
                 "-d",
-                "--name",
-                container_name,
                 "--network",
                 network_name,
                 "-p",
-                f"{pgbouncer_port}:6432",
+                "127.0.0.1::6432",
                 "-v",
-                f"{config_path}:/etc/autopgpool/autopgpool.toml",
+                f"{config_path}:/etc/autopgpool/autopgpool.toml:ro",
                 image_tag,
             ],
-            cwd=temp_workspace,
         )
         .decode()
         .strip()
     )
 
-    return container_id, pgbouncer_port
-
-
-def wait_for_pgbouncer(container_id: str, timeout_seconds: int = 30) -> None:
-    """
-    Wait for PgBouncer to be ready with a timeout.
-
-    :param container_id: Docker container ID
-    :param timeout_seconds: Maximum time to wait in seconds
-    """
-    start_time = time()
-
-    # Wait for pgbouncer to start
-    while True:
-        if time() - start_time > timeout_seconds:
-            raise TimeoutError(f"PgBouncer not ready after {timeout_seconds} seconds")
-
-        try:
-            # Check if pgbouncer process is running
-            result = subprocess.run(
-                ["docker", "exec", container_id, "ps", "aux"],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            if "pgbouncer" in result.stdout and "/usr/bin/pgbouncer" in result.stdout:
-                CONSOLE.print("PgBouncer is running")
-                break
-        except subprocess.CalledProcessError:
-            pass
-
-        sleep(1)
-
-    # Give pgbouncer time to initialize
-    sleep(5)
+    return container_id
 
 
 def cleanup_container(container_id: str) -> None:
@@ -292,11 +226,11 @@ def cleanup_container(container_id: str) -> None:
     :param container_id: Docker container ID
     """
     subprocess.run(["docker", "stop", container_id], check=True)
-    subprocess.run(["docker", "rm", container_id], check=True)
+    subprocess.run(["docker", "rm", "-v", container_id], check=True)
 
 
 @pytest.mark.integration
-def test_autopgpool_connection(temp_workspace: Path) -> None:
+def test_autopgpool_connection(project_root: Path, tmp_path: Path) -> None:
     """
     Test that AutoPGPool correctly routes connections to PostgreSQL.
 
@@ -306,8 +240,9 @@ def test_autopgpool_connection(temp_workspace: Path) -> None:
     3. Builds and starts the AutoPGPool container on the same network
     4. Verifies that connections can be made through the pool
 
-    :param temp_workspace: Temporary directory containing a copy of the workspace
+    :param project_root: AutoPGPool project directory
     """
+    postgres_version = int(os.environ.get("POSTGRES_VERSION", "19"))
     postgres_container_id: str | None = None
     pgbouncer_container_id: str | None = None
     network_name: str | None = None
@@ -318,43 +253,37 @@ def test_autopgpool_connection(temp_workspace: Path) -> None:
         CONSOLE.print(f"Created Docker network: {network_name}")
 
         # Start PostgreSQL container
-        postgres_container_id, postgres_container_name, _ = start_postgres_container(
-            temp_workspace, network_name
+        postgres_container_id, postgres_container_name = start_postgres_container(
+            network_name, postgres_version
         )
-        wait_for_postgres(postgres_container_id)
+        wait_for_postgres(postgres_container_id, 5432)
 
         # Create test configuration - using the container name as hostname
-        config_path = create_test_config(temp_workspace, postgres_container_name, 5432)
+        config_path = create_test_config(tmp_path, postgres_container_name, 5432)
 
         # Build and start AutoPGPool container
-        autopgpool_tag = build_autopgpool_docker_image(temp_workspace)
-        pgbouncer_container_id, pgbouncer_port = start_autopgpool_container(
-            temp_workspace,
+        autopgpool_tag = build_autopgpool_docker_image(project_root)
+        pgbouncer_container_id = start_autopgpool_container(
             autopgpool_tag,
             config_path,
             network_name,
         )
-        wait_for_pgbouncer(pgbouncer_container_id)
+        wait_for_postgres(pgbouncer_container_id, 6432)
 
         # Verify connection through pgbouncer
-        conn = psycopg.connect(
-            host="localhost",
-            port=pgbouncer_port,
+        address = subprocess.check_output(
+            ["docker", "port", pgbouncer_container_id, "6432"], text=True
+        )
+        with psycopg.connect(
+            host="127.0.0.1",
+            port=address.strip().split(":")[1],
             user="test_user",
             password="test_password",
             dbname="test_db",
             connect_timeout=5,
-        )
-
-        try:
-            with conn.cursor() as cur:
-                # Simple query to verify connection
-                cur.execute("SELECT 1 AS test")
-                result = cur.fetchone()
-                assert result is not None
-                assert result[0] == 1
-        finally:
-            conn.close()
+        ) as conn:
+            result = conn.execute("SELECT current_setting('server_version_num')::int / 10000")
+            assert result.fetchone() == (postgres_version,)
 
     except Exception as e:
         CONSOLE.print(f"Error: {e}")
@@ -368,7 +297,7 @@ def test_autopgpool_connection(temp_workspace: Path) -> None:
             CONSOLE.print("PostgreSQL logs:")
             subprocess.run(["docker", "logs", postgres_container_id], check=True)
 
-        raise e
+        raise
     finally:
         # Clean up containers
         if pgbouncer_container_id:

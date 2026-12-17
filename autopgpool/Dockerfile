@@ -35,12 +35,13 @@ WORKDIR /app
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --active --no-install-project
+    uv sync --frozen --active --no-dev --no-install-project
 
-COPY . .
+COPY pyproject.toml uv.lock README.md bootstrap.sh ./
+COPY autopgpool/ autopgpool/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --active
+    uv sync --frozen --active --no-dev
 
 RUN chmod +x /app/bootstrap.sh
 

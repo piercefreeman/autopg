@@ -22,6 +22,7 @@ from autopg.postgres import (
     [
         ("postgres (PostgreSQL) 16.3 (Homebrew)", 16),
         ("postgres (PostgreSQL) 16.6 (Debian 16.6-1.pgdg120+1)", 16),
+        ("postgres (PostgreSQL) 19.0 (Debian 19.0-2.pgdg13+1)", 19),
     ],
 )
 def test_get_postgres_version(version_string: str, expected_version: int) -> None:

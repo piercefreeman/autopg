@@ -2,61 +2,57 @@ name: Test
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      package:
+        type: string
+        default: autopg
+    outputs:
+      postgres-versions:
+        value: ${{ jobs.test.outputs.postgres-versions }}
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON: "3.12"
+  PACKAGE: ${{ inputs.package || 'autopg' }}
+  PROJECT_DIR: ${{ inputs.package == 'autopgpool' && 'autopgpool' || '.' }}
 
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11"]
-
+    outputs:
+      postgres-versions: ${{ steps.versions.outputs.versions }}
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-        
-    - name: Install uv
-      run: |
-        curl -LsSf https://astral.sh/uv/install.sh | sh
-        echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-        
-    - name: Install dependencies
-      run: |
-        uv sync
-        
-    - name: Run tests
-      run: |
-        uv run pytest -vvv autopg
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Run unit tests
+        run: uv run --directory "$PROJECT_DIR" --locked pytest -v "$PACKAGE"
+      - name: Read PostgreSQL image versions
+        id: versions
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          from autopg.constants import DOCKER_DB_VERSIONS
+          print("versions=" + json.dumps(DOCKER_DB_VERSIONS))
+          PY
 
   integration-test:
+    needs: test
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11"]
-
+        postgres-version: ${{ fromJSON(needs.test.outputs.postgres-versions) }}
     steps:
-    - uses: actions/checkout@v4
-    
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-        
-    - name: Install uv
-      run: |
-        curl -LsSf https://astral.sh/uv/install.sh | sh
-        echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-        
-    - name: Install dependencies
-      run: |
-        uv sync
-        
-    - name: Run integration tests
-      run: |
-        uv run pytest -vvv -m "integration" autopg
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Test PostgreSQL ${{ matrix.postgres-version }}
+        env:
+          POSTGRES_VERSION: ${{ matrix.postgres-version }}
+        run: uv run --directory "$PROJECT_DIR" --locked pytest -v -m integration "$PACKAGE"

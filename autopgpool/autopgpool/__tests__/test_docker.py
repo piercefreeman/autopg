@@ -10,18 +10,12 @@ import pytest
 import tomli_w
 
 from autopgpool.config import MainConfig, PgbouncerConfig, Pool, User
-from autopgpool.logging import CONSOLE
 
 T = TypeVar("T")
 
 
 def build_autopgpool_docker_image(project_root: Path) -> str:
-    """
-    Build the AutoPGPool Docker image for testing.
-
-    :param project_root: AutoPGPool project directory
-    :return: Docker image tag
-    """
+    """Build the pool image from the AutoPGPool project directory."""
     test_tag = "autopgpool:test"
     subprocess.run(
         [
@@ -38,11 +32,7 @@ def build_autopgpool_docker_image(project_root: Path) -> str:
 
 
 def create_docker_network() -> str:
-    """
-    Create a Docker network for testing.
-
-    :return: Network name
-    """
+    """Create an isolated network for the pool and its database."""
     network_name = f"autopgpool-test-{uuid4().hex}"
     subprocess.run(
         ["docker", "network", "create", network_name],
@@ -52,11 +42,7 @@ def create_docker_network() -> str:
 
 
 def remove_docker_network(network_name: str) -> None:
-    """
-    Remove a Docker network.
-
-    :param network_name: Name of the network to remove
-    """
+    """Remove the test network after both containers are gone."""
     subprocess.run(
         ["docker", "network", "rm", network_name],
         check=True,
@@ -64,13 +50,7 @@ def remove_docker_network(network_name: str) -> None:
 
 
 def start_postgres_container(network_name: str, postgres_version: int) -> tuple[str, str]:
-    """
-    Start a PostgreSQL container for testing.
-
-    :param postgres_version: PostgreSQL major version
-    :param network_name: Docker network name to connect to
-    :return: Container ID and container name
-    """
+    """Start the selected PostgreSQL major on the private test network."""
     container_name = f"postgres-{uuid4().hex}"
 
     container_id = (
@@ -121,14 +101,7 @@ def wait_for_postgres(container_id: str, port: int) -> None:
 
 
 def create_test_config(tmp_path: Path, postgres_host: str, postgres_port: int) -> Path:
-    """
-    Create a test configuration file for autopgpool using the pydantic models.
-
-    :param tmp_path: Temporary directory for the test configuration
-    :param postgres_host: Hostname of the PostgreSQL container
-    :param postgres_port: Port of the PostgreSQL container
-    :return: Path to the configuration file
-    """
+    """Write a pool configuration pointing at the test database."""
     # Create the user model
     test_user = User(username="test_user", password="test_password", grants=["test_db"])
 
@@ -189,14 +162,7 @@ def start_autopgpool_container(
     config_path: Path,
     network_name: str,
 ) -> str:
-    """
-    Start an autopgpool container for testing.
-
-    :param image_tag: Docker image tag to run
-    :param config_path: Path to the configuration file
-    :param network_name: Docker network name to connect to
-    :return: Container ID
-    """
+    """Start AutoPGPool with a temporary configuration and a loopback port."""
     container_id = (
         subprocess.check_output(
             [
@@ -219,91 +185,45 @@ def start_autopgpool_container(
     return container_id
 
 
-def cleanup_container(container_id: str) -> None:
-    """
-    Stop and remove a Docker container.
+def register_container_cleanup(request: pytest.FixtureRequest, container_id: str) -> None:
+    """Run finalizers in reverse order so log failures cannot prevent removal."""
+    request.addfinalizer(lambda: subprocess.run(["docker", "rm", "-fv", container_id], check=True))
+    request.addfinalizer(lambda: subprocess.run(["docker", "logs", container_id]))
 
-    :param container_id: Docker container ID
-    """
-    subprocess.run(["docker", "stop", container_id], check=True)
-    subprocess.run(["docker", "rm", "-v", container_id], check=True)
+
+@pytest.fixture
+def pgbouncer_container(
+    request: pytest.FixtureRequest, project_root: Path, tmp_path: Path
+) -> tuple[str, int]:
+    """Start PostgreSQL and PgBouncer with independent cleanup for each resource."""
+    postgres_version = int(os.environ.get("POSTGRES_VERSION", "19"))
+    network_name = create_docker_network()
+    request.addfinalizer(lambda: remove_docker_network(network_name))
+
+    postgres_id, postgres_host = start_postgres_container(network_name, postgres_version)
+    register_container_cleanup(request, postgres_id)
+    wait_for_postgres(postgres_id, 5432)
+
+    config_path = create_test_config(tmp_path, postgres_host, 5432)
+    image_tag = build_autopgpool_docker_image(project_root)
+    pool_id = start_autopgpool_container(image_tag, config_path, network_name)
+    register_container_cleanup(request, pool_id)
+    wait_for_postgres(pool_id, 6432)
+    return pool_id, postgres_version
 
 
 @pytest.mark.integration
-def test_autopgpool_connection(project_root: Path, tmp_path: Path) -> None:
-    """
-    Test that AutoPGPool correctly routes connections to PostgreSQL.
-
-    This test:
-    1. Creates a Docker network
-    2. Starts a PostgreSQL container on the network
-    3. Builds and starts the AutoPGPool container on the same network
-    4. Verifies that connections can be made through the pool
-
-    :param project_root: AutoPGPool project directory
-    """
-    postgres_version = int(os.environ.get("POSTGRES_VERSION", "19"))
-    postgres_container_id: str | None = None
-    pgbouncer_container_id: str | None = None
-    network_name: str | None = None
-
-    try:
-        # Create Docker network
-        network_name = create_docker_network()
-        CONSOLE.print(f"Created Docker network: {network_name}")
-
-        # Start PostgreSQL container
-        postgres_container_id, postgres_container_name = start_postgres_container(
-            network_name, postgres_version
-        )
-        wait_for_postgres(postgres_container_id, 5432)
-
-        # Create test configuration - using the container name as hostname
-        config_path = create_test_config(tmp_path, postgres_container_name, 5432)
-
-        # Build and start AutoPGPool container
-        autopgpool_tag = build_autopgpool_docker_image(project_root)
-        pgbouncer_container_id = start_autopgpool_container(
-            autopgpool_tag,
-            config_path,
-            network_name,
-        )
-        wait_for_postgres(pgbouncer_container_id, 6432)
-
-        # Verify connection through pgbouncer
-        address = subprocess.check_output(
-            ["docker", "port", pgbouncer_container_id, "6432"], text=True
-        )
-        with psycopg.connect(
-            host="127.0.0.1",
-            port=address.strip().split(":")[1],
-            user="test_user",
-            password="test_password",
-            dbname="test_db",
-            connect_timeout=5,
-        ) as conn:
-            result = conn.execute("SELECT current_setting('server_version_num')::int / 10000")
-            assert result.fetchone() == (postgres_version,)
-
-    except Exception as e:
-        CONSOLE.print(f"Error: {e}")
-
-        # Print logs from containers
-        if pgbouncer_container_id:
-            CONSOLE.print("PgBouncer logs:")
-            subprocess.run(["docker", "logs", pgbouncer_container_id], check=True)
-
-        if postgres_container_id:
-            CONSOLE.print("PostgreSQL logs:")
-            subprocess.run(["docker", "logs", postgres_container_id], check=True)
-
-        raise
-    finally:
-        # Clean up containers
-        if pgbouncer_container_id:
-            cleanup_container(pgbouncer_container_id)
-        if postgres_container_id:
-            cleanup_container(postgres_container_id)
-        # Clean up network
-        if network_name:
-            remove_docker_network(network_name)
+def test_autopgpool_connection(pgbouncer_container: tuple[str, int]) -> None:
+    """Verify that AutoPGPool routes queries to the expected PostgreSQL major."""
+    pgbouncer_container_id, postgres_version = pgbouncer_container
+    address = subprocess.check_output(["docker", "port", pgbouncer_container_id, "6432"], text=True)
+    with psycopg.connect(
+        host="127.0.0.1",
+        port=address.strip().split(":")[1],
+        user="test_user",
+        password="test_password",
+        dbname="test_db",
+        connect_timeout=5,
+    ) as conn:
+        result = conn.execute("SELECT current_setting('server_version_num')::int / 10000")
+        assert result.fetchone() == (postgres_version,)

@@ -19,6 +19,7 @@ versions = (
 
 
 def build_docker_image(postgres_version: int) -> str:
+    """Build the AutoPG image for one PostgreSQL major."""
     test_tag = f"autopg:test-{postgres_version}"
     subprocess.run(
         [
@@ -38,7 +39,7 @@ def build_docker_image(postgres_version: int) -> str:
 
 
 def wait_for_postgres(container_id: str) -> None:
-    # The entrypoint's temporary init server only listens on a Unix socket.
+    """Wait for TCP so the socket-only init server cannot signal readiness."""
     deadline = monotonic() + 60
     while monotonic() < deadline:
         result = subprocess.run(
@@ -50,10 +51,9 @@ def wait_for_postgres(container_id: str) -> None:
     raise TimeoutError("PostgreSQL did not start within 60 seconds")
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("postgres_version", versions)
-def test_docker_postgres(postgres_version: int) -> None:
-    """Verify the built image, generated settings, and diagnostics against a live server."""
+@pytest.fixture
+def postgres_container(request: pytest.FixtureRequest, postgres_version: int) -> str:
+    """Run a disposable AutoPG server and capture its logs during teardown."""
     assert postgres_version in DOCKER_DB_VERSIONS
     test_tag = build_docker_image(postgres_version)
     container_id = subprocess.check_output(
@@ -78,33 +78,36 @@ def test_docker_postgres(postgres_version: int) -> None:
         text=True,
     ).strip()
 
-    try:
-        wait_for_postgres(container_id)
-        address = subprocess.check_output(["docker", "port", container_id, "5432"], text=True)
-        params = {
-            "host": "127.0.0.1",
-            "port": address.strip().split(":")[1],
-            "user": "test_user",
-            "password": "test_password",
-            "dbname": "test_user",
-            "connect_timeout": 5,
-        }
-        with psycopg.connect(**params) as conn:
-            assert conn.info.server_version // 10000 == postgres_version
-            assert conn.execute("SHOW max_connections").fetchone() == ("45",)
-            assert conn.execute("SHOW shared_buffers").fetchone() == ("256MB",)
-            assert conn.execute("SHOW max_parallel_workers").fetchone() == ("4",)
-            assert conn.execute("SHOW pg_stat_statements.track").fetchone() == ("all",)
-            conn.execute("CREATE TABLE autopg_probe (id integer PRIMARY KEY)")
-            conn.execute("INSERT INTO autopg_probe VALUES (1)")
-            assert conn.execute("SELECT id FROM autopg_probe").fetchone() == (1,)
+    request.addfinalizer(lambda: subprocess.run(["docker", "rm", "-fv", container_id], check=True))
+    request.addfinalizer(lambda: subprocess.run(["docker", "logs", container_id]))
+    wait_for_postgres(container_id)
+    return container_id
 
-        with closing(DiagnosticController(params)) as diagnostics:
-            table = diagnostics.analyze_table("autopg_probe")
-            assert table.indexes and table.columns
-            assert any(plan.rows_actual == 1 for plan in table.explain_results)
-    except Exception:
-        subprocess.run(["docker", "logs", container_id])
-        raise
-    finally:
-        subprocess.run(["docker", "rm", "-fv", container_id], check=True)
+
+@pytest.mark.integration
+@pytest.mark.parametrize("postgres_version", versions)
+def test_docker_postgres(postgres_version: int, postgres_container: str) -> None:
+    """Verify the built image, generated settings, and diagnostics against a live server."""
+    address = subprocess.check_output(["docker", "port", postgres_container, "5432"], text=True)
+    params = {
+        "host": "127.0.0.1",
+        "port": address.strip().split(":")[1],
+        "user": "test_user",
+        "password": "test_password",
+        "dbname": "test_user",
+        "connect_timeout": 5,
+    }
+    with psycopg.connect(**params) as conn:
+        assert conn.info.server_version // 10000 == postgres_version
+        assert conn.execute("SHOW max_connections").fetchone() == ("45",)
+        assert conn.execute("SHOW shared_buffers").fetchone() == ("256MB",)
+        assert conn.execute("SHOW max_parallel_workers").fetchone() == ("4",)
+        assert conn.execute("SHOW pg_stat_statements.track").fetchone() == ("all",)
+        conn.execute("CREATE TABLE autopg_probe (id integer PRIMARY KEY)")
+        conn.execute("INSERT INTO autopg_probe VALUES (1)")
+        assert conn.execute("SELECT id FROM autopg_probe").fetchone() == (1,)
+
+    with closing(DiagnosticController(params)) as diagnostics:
+        table = diagnostics.analyze_table("autopg_probe")
+        assert table.indexes and table.columns
+        assert any(plan.rows_actual == 1 for plan in table.explain_results)
